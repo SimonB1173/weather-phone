@@ -297,9 +297,11 @@ function playbackWithStarTwiml(text, options = {}) {
 }
 
 function playbackAudioWithStarTwiml(audioUrl) {
-  console.log("PLAYBACK AUDIO URL SENT TO TWILIO:", audioUrl);
+  const audioUrlForTwilio = `${audioUrl}${audioUrl.includes("?") ? "&" : "?"}v=${Date.now()}`;
 
-  const safeUrl = xmlEscape(audioUrl);
+  console.log("PLAYBACK AUDIO URL SENT TO TWILIO:", audioUrlForTwilio);
+
+  const safeUrl = xmlEscape(audioUrlForTwilio);
 
   const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
