@@ -4447,7 +4447,7 @@ if (!speech) {
   return twiml;
 }
 
-if (location?.country === "CA") {
+if (isGoogleAudioLocation(location)) {
   let audioKey = `playback-${playback.type}-${unit}`;
 
   if (playback.type === "hourly") {
