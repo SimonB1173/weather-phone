@@ -297,8 +297,6 @@ function playbackWithStarTwiml(text, options = {}) {
 }
 
 function playbackAudioWithStarTwiml(audioUrl) {
-  console.log("PLAYBACK AUDIO URL SENT TO TWILIO:", audioUrl);
-
   const safeUrl = xmlEscape(audioUrl);
 
   const twiml = `<?xml version="1.0" encoding="UTF-8"?>
@@ -310,6 +308,10 @@ function playbackAudioWithStarTwiml(audioUrl) {
 </Response>`;
 
   return twiml;
+}
+
+function getCallKey(req) {
+  return String(req.body.CallSid || "unknown").trim();
 }
 
 function getDigits(req) {
@@ -406,25 +408,7 @@ function publicAudioUrlForObject(objectName) {
   return `${PUBLIC_AUDIO_BASE_URL.replace(/\/+$/, "")}/${objectName}`;
 }
 
-function audioUrlWithVersion(url, version) {
-  if (!url) return url;
-
-  const cleanVersion = String(version || "").trim().slice(0, 16);
-  if (!cleanVersion) return url;
-
-  // Remove old query string so we never stack ?v= over ?v=
-  const baseUrl = String(url).split("?")[0];
-
-  return `${baseUrl}?v=${encodeURIComponent(cleanVersion)}`;
-}
-
-async function generateAndUploadSpeechAudio({
-  objectName,
-  speech,
-  speechHash,
-  audioKey,
-  location
-}) {
+async function generateAndUploadSpeechAudio({ objectName, speech }) {
   if (!GCS_BUCKET_NAME || !PUBLIC_AUDIO_BASE_URL) {
     throw new Error("Google Cloud audio storage is not configured");
   }
@@ -454,63 +438,11 @@ async function generateAndUploadSpeechAudio({
       resumable: false,
       contentType: "audio/wav",
       metadata: {
-        cacheControl: "public, max-age=86400",
-        metadata: {
-          speechHash,
-          voice: GOOGLE_TTS_VOICE,
-          audioKey: String(audioKey || ""),
-          location: location?.label || location?.name || "",
-          updatedAt: new Date().toISOString()
-        }
+        cacheControl: "no-cache, max-age=0"
       }
     });
 
   return publicAudioUrlForObject(objectName);
-}
-
-async function getExistingGcsAudioIfHashMatches(objectName, speechHash) {
-  if (!GCS_BUCKET_NAME || !PUBLIC_AUDIO_BASE_URL) {
-    return null;
-  }
-
-  try {
-    const file = storageClient.bucket(GCS_BUCKET_NAME).file(objectName);
-    const [exists] = await file.exists();
-
-    if (!exists) {
-      return null;
-    }
-
-    const [metadata] = await file.getMetadata();
-    const existingHash = metadata?.metadata?.speechHash || "";
-    const existingVoice = metadata?.metadata?.voice || "";
-
-    if (existingHash === speechHash && existingVoice === GOOGLE_TTS_VOICE) {
-      const plainUrl = publicAudioUrlForObject(objectName);
-
-      return {
-        url: audioUrlWithVersion(plainUrl, speechHash),
-        hash: existingHash,
-        voice: existingVoice
-      };
-    }
-
-    console.log("GCS audio exists but hash does not match:", {
-      objectName,
-      existingHash,
-      newHash: speechHash,
-      existingVoice,
-      voice: GOOGLE_TTS_VOICE
-    });
-
-    return null;
-  } catch (error) {
-    console.error("GCS metadata check failed:", {
-      objectName,
-      message: error.message
-    });
-    return null;
-  }
 }
 
 function refreshCanadaAudioInBackground({ objectName, speech, speechHash, location, audioKey }) {
@@ -524,63 +456,26 @@ function refreshCanadaAudioInBackground({ objectName, speech, speechHash, locati
     return;
   }
 
-  const job = (async () => {
-    const gcsHit = await getExistingGcsAudioIfHashMatches(objectName, speechHash);
-
-    if (gcsHit?.url) {
+  const job = generateAndUploadSpeechAudio({
+    objectName,
+    speech
+  })
+    .then((uploadedUrl) => {
       const updatedCache = loadJsonFile(CANADA_AUDIO_CACHE_FILE, {});
 
       updatedCache[objectName] = {
         hash: speechHash,
-        url: gcsHit.url,
+        url: uploadedUrl,
         updatedAt: new Date().toISOString(),
         location: location?.label || location?.name || "",
         audioKey,
-        voice: GOOGLE_TTS_VOICE,
-        source: "gcs-metadata"
+        voice: GOOGLE_TTS_VOICE
       };
 
       saveJsonFile(CANADA_AUDIO_CACHE_FILE, updatedCache);
 
-      console.log("TTS SKIPPED, GCS audio already matches:", objectName);
-      return;
-    }
-
-    console.log("TTS WILL RUN:", {
-      objectName,
-      audioKey,
-      voice: GOOGLE_TTS_VOICE,
-      newHash: speechHash,
-      source: "background-refresh",
-      speechPreview: speech.slice(0, 160)
-    });
-
-    const uploadedUrl = await generateAndUploadSpeechAudio({
-      objectName,
-      speech,
-      speechHash,
-      audioKey,
-      location
-    });
-
-    const versionedUploadedUrl = audioUrlWithVersion(uploadedUrl, speechHash);
-
-    const updatedCache = loadJsonFile(CANADA_AUDIO_CACHE_FILE, {});
-
-    updatedCache[objectName] = {
-      hash: speechHash,
-      url: versionedUploadedUrl,
-      updatedAt: new Date().toISOString(),
-      location: location?.label || location?.name || "",
-      audioKey,
-      voice: GOOGLE_TTS_VOICE,
-      source: "generated"
-    };
-
-    saveJsonFile(CANADA_AUDIO_CACHE_FILE, updatedCache);
-
-    console.log("Canada audio updated:", objectName);
-  })()
+      console.log("Canada audio updated:", objectName);
+    })
     .catch((error) => {
       console.error("Canada audio background update failed:", error.message);
     })
@@ -612,39 +507,10 @@ async function updateCanadaAudioNow({ location, audioKey, text }) {
   const existing = cache[objectName];
 
   if (existing?.hash === speechHash && existing?.url) {
-    const versionedExistingUrl = audioUrlWithVersion(existing.url, speechHash);
-
     return {
       status: "unchanged",
       objectName,
-      url: versionedExistingUrl,
-      audioKey
-    };
-  }
-
-  const gcsHit = await getExistingGcsAudioIfHashMatches(objectName, speechHash);
-
-  if (gcsHit?.url) {
-    const updatedCache = loadJsonFile(CANADA_AUDIO_CACHE_FILE, {});
-
-    updatedCache[objectName] = {
-      hash: speechHash,
-      url: gcsHit.url,
-      updatedAt: new Date().toISOString(),
-      location: location?.label || location?.name || "",
-      audioKey,
-      voice: GOOGLE_TTS_VOICE,
-      source: "gcs-metadata"
-    };
-
-    saveJsonFile(CANADA_AUDIO_CACHE_FILE, updatedCache);
-
-    console.log("TTS SKIPPED, GCS audio already matches:", objectName);
-
-    return {
-      status: "unchanged-gcs",
-      objectName,
-      url: gcsHit.url,
+      url: existing.url,
       audioKey
     };
   }
@@ -666,44 +532,16 @@ async function updateCanadaAudioNow({ location, audioKey, text }) {
     }
   }
 
-console.log("TTS WILL RUN:", {
-  objectName,
-  audioKey,
-  voice: GOOGLE_TTS_VOICE,
-  newHash: speechHash,
-  existingHash: existing?.hash || "",
-  existingUrl: existing?.url || "",
-  sameHash: existing?.hash === speechHash,
-  speechPreview: cleanedSpeech.slice(0, 160)
-});
-
-    console.log("TTS WILL RUN:", {
-    objectName,
-    audioKey,
-    voice: GOOGLE_TTS_VOICE,
-    newHash: speechHash,
-    existingHash: existing?.hash || "",
-    existingUrl: existing?.url || "",
-    sameHash: existing?.hash === speechHash,
-    source: "warmup-now",
-    speechPreview: cleanedSpeech.slice(0, 160)
-  });
-
   const uploadedUrl = await generateAndUploadSpeechAudio({
     objectName,
-    speech: cleanedSpeech,
-    speechHash,
-    audioKey,
-    location
+    speech: cleanedSpeech
   });
-
-  const versionedUploadedUrl = audioUrlWithVersion(uploadedUrl, speechHash);
 
   const updatedCache = loadJsonFile(CANADA_AUDIO_CACHE_FILE, {});
 
   updatedCache[objectName] = {
     hash: speechHash,
-    url: versionedUploadedUrl,
+    url: uploadedUrl,
     updatedAt: new Date().toISOString(),
     location: location?.label || location?.name || "",
     audioKey,
@@ -717,9 +555,10 @@ console.log("TTS WILL RUN:", {
   return {
     status: "updated",
     objectName,
-    url: versionedUploadedUrl,
+    url: uploadedUrl,
     audioKey
   };
+}
 
 function getCanadaAudioDecision(location, audioKey, text) {
   const cleanedSpeech = normalizeSpeechForHash(text);
@@ -744,7 +583,7 @@ function getCanadaAudioDecision(location, audioKey, text) {
   if (existing?.hash === speechHash && existing?.url) {
     return {
       mode: "play",
-      url: audioUrlWithVersion(existing.url, speechHash),
+      url: existing.url,
       reason: "exact-cache-hit"
     };
   }
@@ -764,8 +603,8 @@ function getCanadaAudioDecision(location, audioKey, text) {
   if (existing?.url) {
     return {
       mode: "play",
-      url: audioUrlWithVersion(existing.url, existing.hash || "stale"),
-      pendingAudioUrl: audioUrlWithVersion(pendingAudioUrl, speechHash),
+      url: existing.url,
+      pendingAudioUrl,
       reason: "stale-cache-played-while-refreshing"
     };
   }
@@ -786,13 +625,6 @@ function sayOrPlayCanadaAudio(twimlNode, location, audioKey, text) {
   const decision = getCanadaAudioDecision(location, audioKey, text);
 
   if (decision.mode === "play" && decision.url) {
-    console.log("MENU AUDIO URL SENT TO TWILIO:", {
-      location: location?.id || location?.label || "",
-      audioKey,
-      reason: decision.reason || "",
-      url: decision.url
-    });
-
     twimlNode.play(decision.url);
     return;
   }
@@ -1426,15 +1258,15 @@ function playIntroAdIfNeeded(twiml, req = null) {
 }
 
 function buildRootMenuInto(twiml, req = null) {
-  const gather = twiml.gather(gatherOptions("/root-menu", 8, 1));
-
   sayOrPlayGlobalAudio(
-    gather,
+    twiml,
     "root-menu-intro",
     buildRootMenuIntroText()
   );
 
-  playIntroAdIfNeeded(gather, req);
+  playIntroAdIfNeeded(twiml, req);
+
+  const gather = twiml.gather(gatherOptions("/root-menu", 8, 1));
 
   sayOrPlayGlobalAudio(
     gather,
@@ -4471,7 +4303,7 @@ if (!speech) {
   return twiml;
 }
 
-if (location?.country === "CA") {
+if (isGoogleAudioLocation(location)) {
   let audioKey = `playback-${playback.type}-${unit}`;
 
   if (playback.type === "hourly") {
