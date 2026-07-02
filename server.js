@@ -297,6 +297,8 @@ function playbackWithStarTwiml(text, options = {}) {
 }
 
 function playbackAudioWithStarTwiml(audioUrl) {
+  console.log("PLAYBACK AUDIO URL SENT TO TWILIO:", audioUrl);
+
   const safeUrl = xmlEscape(audioUrl);
 
   const twiml = `<?xml version="1.0" encoding="UTF-8"?>
