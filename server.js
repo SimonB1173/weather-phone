@@ -1297,7 +1297,7 @@ function greetingAudioKey(greeting) {
 }
 
 function buildRootMenuIntroText() {
-  return "Welcome to the Weather and Info Line. Country weather forecasts are coming this week.";
+  return "Welcome to the Weather and Info Line.";
 }
 
 function buildRootMenuChoicesText() {
