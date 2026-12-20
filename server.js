@@ -1772,6 +1772,11 @@ function classifyHourlyBucket(item, tz = "UTC") {
   else if (wind >= 18) windTag = "breezy";
 
   const tempBand = Math.round(Number(item.temp || 0) / 2);
+  // Environment Canada rows carry EC's own wording ("chance of flurries",
+  // "periods of light snow"). A change in that wording starts a new block,
+  // so two different conditions are never spoken as one.
+  const ecCondition = String(item.condition || "").trim().toLowerCase();
+  if (ecCondition) return `${ecCondition}|${windTag}|${tempBand}`;
   return `${condition}|${precipTag}|${windTag}|${tempBand}`;
 }
 
@@ -1799,19 +1804,36 @@ function summarizeHourlyBlock(block, tz, unit = "C") {
         .toLowerCase()
     : weatherCodeToText(first.code, isNight);
 
-  const parts = [`From ${start} until ${end}, ${spokenCondition}. Around ${avgTemp} degrees.`];
+  // Environment Canada: put EC's likelihood right into the condition, once:
+  // "chance of flurries" -> "60 percent chance of flurries";
+  // "periods of light snow" -> "periods of light snow, 80 percent chance".
+  let conditionText = spokenCondition;
+  const mentionsPrecip = /snow|flurr|rain|shower|drizzle|pellet|hail|thunder|sleet|precip/.test(spokenCondition);
+  if (rawCondition && maxRainChance > 0 && mentionsPrecip) {
+    const pct = Math.round(maxRainChance);
+    conditionText = /^chance of /.test(spokenCondition)
+      ? `${pct} percent ${spokenCondition}`
+      : `${spokenCondition}, ${pct} percent chance`;
+  }
+
+  const parts = [`From ${start} until ${end}, ${conditionText}. Around ${avgTemp} degrees.`];
 
   if (Math.abs(avgAppTemp - avgTemp) >= 3) {
     parts.push(`Feels like ${formatSignedTemp(avgAppTempC, unit)}.`);
   }
-  if (maxRainChance >= 45 && totalRain <= 0.05 && totalSnow <= 0.02) {
-    parts.push(`${Math.round(maxRainChance)} percent chance of precipitation.`);
-  }
-  if (totalRain > 0.05) {
-    parts.push(totalRain >= 3 ? "Rain at times." : "Light rain or a few showers.");
-  }
-  if (totalSnow > 0.02) {
-    parts.push(totalSnow >= 2 ? "Snow at times." : "Light snow or flurries.");
+  if (rawCondition) {
+    // Environment Canada: the likelihood is already in the condition above;
+    // no guessed "snow at times" / "light rain" lines.
+  } else {
+    if (maxRainChance >= 45 && totalRain <= 0.05 && totalSnow <= 0.02) {
+      parts.push(`${Math.round(maxRainChance)} percent chance of precipitation.`);
+    }
+    if (totalRain > 0.05) {
+      parts.push(totalRain >= 3 ? "Rain at times." : "Light rain or a few showers.");
+    }
+    if (totalSnow > 0.02) {
+      parts.push(totalSnow >= 2 ? "Snow at times." : "Light snow or flurries.");
+    }
   }
   if (maxWind >= (unit === "F" ? 22 : 35) || maxGust >= (unit === "F" ? 34 : 55)) {
     parts.push("Windy.");
