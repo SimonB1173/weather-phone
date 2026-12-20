@@ -64,7 +64,8 @@ const BORDER_CACHE_MS = 30 * 1000;
 const LIVE_TRAFFIC_CACHE_MS = 30 * 1000;
 const CURRENT_WEATHER_CACHE_MS = 2 * 60 * 1000;
 
-const EC_API_TIMEOUT_MS = 5000;
+// Environment Canada's API often takes 7-60 s; 5 s made the warm-ups fail.
+const EC_API_TIMEOUT_MS = Number(process.env.EC_API_TIMEOUT_MS || 20000);
 const EC_ALERT_TIMEOUT_MS = 5000;
 const OPEN_METEO_TIMEOUT_MS = 15000;
 const BORDER_API_TIMEOUT_MS = 15000;
@@ -2002,16 +2003,28 @@ function haversineKm(lat1, lon1, lat2, lon2) {
 
 async function ecApiGet(url, params = {}) {
   const started = Date.now();
-  const response = await axios.get(url, {
-    params,
-    timeout: EC_API_TIMEOUT_MS,
-    headers: {
-      "User-Agent": "weather-line-ec/3.0",
-      Accept: "application/json"
+  let lastError;
+
+  // One retry: a slow EC answer is usually fast on the second try.
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const response = await axios.get(url, {
+        params,
+        timeout: EC_API_TIMEOUT_MS,
+        headers: {
+          "User-Agent": "weather-line-ec/3.0",
+          Accept: "application/json"
+        }
+      });
+      console.log("EC API OK", url, "attempt=", attempt, "ms=", Date.now() - started);
+      return response.data;
+    } catch (error) {
+      lastError = error;
+      console.error("EC API attempt failed", url, "attempt=", attempt, error.message);
     }
-  });
-  console.log("EC API OK", url, "ms=", Date.now() - started);
-  return response.data;
+  }
+
+  throw lastError;
 }
 
 async function findNearestEcCityPagePoint(location) {
@@ -2038,12 +2051,188 @@ async function findNearestEcCityPagePoint(location) {
   return { id: String(chosen.id || ""), distanceKm: features[0].distanceKm };
 }
 
+// ---------------------------------------------------------------------------
+// Environment Canada source switch.
+// EC_SOURCE=datamart (default): read the city page XML file from
+//   https://dd.weather.gc.ca (EC's file server, same bulletin, ~0.1 s).
+// EC_SOURCE=api: the old way, https://api.weather.gc.ca (slow since Dec 2026).
+// To go back to the old way, set EC_SOURCE=api in Render > Environment.
+// ---------------------------------------------------------------------------
+const EC_SOURCE = String(process.env.EC_SOURCE || "datamart").trim().toLowerCase();
+const EC_DATAMART_BASE = "https://dd.weather.gc.ca";
+const EC_DATAMART_TIMEOUT_MS = Number(process.env.EC_DATAMART_TIMEOUT_MS || 10000);
+
+// Datamart station code for each Canada preset (nearest EC city page).
+const EC_DATAMART_SITES = {
+  montreal: { province: "QC", site: "s0000635" },    // Montréal
+  tosh: { province: "QC", site: "s0000604" },        // Boisbriand
+  laurentians: { province: "QC", site: "s0000214" }  // Sainte-Agathe-des-Monts
+};
+
+async function datamartGetText(url) {
+  const response = await axios.get(url, {
+    timeout: EC_DATAMART_TIMEOUT_MS,
+    responseType: "text",
+    headers: { "User-Agent": "weather-line-ec/3.0" }
+  });
+  return String(response.data || "");
+}
+
+// Newest city page file for a site: look in this UTC hour's folder, then up to
+// 3 hours back (crossing midnight into yesterday's dated folder if needed).
+async function findLatestDatamartCityPageUrl(province, site) {
+  const now = new Date();
+  for (let back = 0; back <= 3; back++) {
+    const t = new Date(now.getTime() - back * 3600 * 1000);
+    const ymd = t.toISOString().slice(0, 10).replace(/-/g, "");
+    const hh = String(t.getUTCHours()).padStart(2, "0");
+    const folder = `${EC_DATAMART_BASE}/${ymd}/WXO-DD/citypage_weather/${province}/${hh}/`;
+
+    let listing;
+    try {
+      listing = await datamartGetText(folder);
+    } catch (error) {
+      if (error.response && error.response.status === 404) continue;
+      throw error;
+    }
+
+    const re = new RegExp(`href="([^"]*_${site}_en\\.xml)"`, "g");
+    const files = [...listing.matchAll(re)].map((m) => m[1]).sort();
+    if (files.length) return folder + files[files.length - 1];
+  }
+  throw new Error(`No Environment Canada city page file found for ${site} in the last 4 hours`);
+}
+
+function ecXmlTimestampToIso(raw) {
+  const s = String(raw || "").trim();
+  if (!/^\d{12,14}$/.test(s)) return "";
+  const sec = s.length >= 14 ? s.slice(12, 14) : "00";
+  return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}T${s.slice(8, 10)}:${s.slice(10, 12)}:${sec}Z`;
+}
+
+// Turns EC's city page XML into the same shape the API returns
+// ({ properties: { currentConditions, forecastGroup, hourlyForecastGroup } }),
+// so every speech function downstream works exactly as before.
+function ecXmlToApiItem(xml) {
+  const cheerio = require("cheerio");
+  const $ = cheerio.load(xml, { xmlMode: true });
+  const en = (v) => ({ en: v, fr: v });
+  const num = (text) => {
+    const s = String(text ?? "").trim();
+    if (s === "") return undefined;
+    const n = Number(s);
+    return Number.isFinite(n) ? n : undefined;
+  };
+  const valueObj = (el) => {
+    const n = num($(el).first().text());
+    return n === undefined ? undefined : { value: en(n) };
+  };
+  const utcStamp = (scope, name) =>
+    ecXmlTimestampToIso(scope.children(`dateTime[name="${name}"][zone="UTC"]`).first().children("timeStamp").text());
+
+  const cc = $("siteData > currentConditions").first();
+  const currentConditions = {};
+  if (cc.length) {
+    const ts = utcStamp(cc, "observation");
+    if (ts) currentConditions.timestamp = en(ts);
+    const station = cc.children("station").first();
+    if (station.text().trim()) currentConditions.station = { code: en(station.attr("code") || ""), value: en(station.text().trim()) };
+    const condition = cc.children("condition").first().text().trim();
+    if (condition) currentConditions.condition = en(condition);
+    for (const tag of ["temperature", "windChill", "humidex"]) {
+      const v = valueObj(cc.children(tag));
+      if (v) currentConditions[tag] = v;
+    }
+    const w = cc.children("wind").first();
+    if (w.length) {
+      const wind = {};
+      const speed = valueObj(w.children("speed"));
+      const gust = valueObj(w.children("gust"));
+      const bearing = valueObj(w.children("bearing"));
+      const dir = w.children("direction").first().text().trim();
+      if (speed) wind.speed = speed;
+      if (gust) wind.gust = gust;
+      if (bearing) wind.bearing = bearing;
+      if (dir) wind.direction = { value: en(dir) };
+      currentConditions.wind = wind;
+    }
+  }
+
+  const fg = $("siteData > forecastGroup").first();
+  const forecastGroup = { forecasts: [] };
+  const fgTs = utcStamp(fg, "forecastIssue");
+  if (fgTs) forecastGroup.timestamp = en(fgTs);
+  fg.children("forecast").each((_, el) => {
+    const f = $(el);
+    const text = (sel) => f.find(sel).first().text().trim();
+    const period = f.children("period").first();
+    const out = {
+      period: { textForecastName: en(period.attr("textForecastName") || ""), value: en(period.text().trim()) },
+      textSummary: en(f.children("textSummary").first().text().trim()),
+      abbreviatedForecast: { textSummary: en(text("abbreviatedForecast > textSummary")) },
+      temperatures: {
+        textSummary: en(text("temperatures > textSummary")),
+        temperature: f.find("temperatures > temperature").map((__, t) => ({
+          class: en($(t).attr("class") || ""),
+          value: en(num($(t).text()))
+        })).get()
+      },
+      winds: { textSummary: en(text("winds > textSummary")) }
+    };
+    const precip = text("precipitation > textSummary");
+    if (precip) out.precipitation = { textSummary: en(precip) };
+    const uv = text("uv > textSummary");
+    if (uv) out.uv = { textSummary: en(uv) };
+    forecastGroup.forecasts.push(out);
+  });
+
+  const hourlyForecasts = [];
+  $("siteData > hourlyForecastGroup > hourlyForecast").each((_, el) => {
+    const h = $(el);
+    const row = { timestamp: ecXmlTimestampToIso(h.attr("dateTimeUTC")) };
+    const condition = h.children("condition").first().text().trim();
+    if (condition) row.condition = en(condition);
+    const temp = valueObj(h.children("temperature"));
+    if (temp) row.temperature = temp;
+    const lop = valueObj(h.children("lop"));
+    if (lop) row.lop = lop;
+    // Hourly wind and UV are left out on purpose: the API rows never gave the
+    // speech hourly wind (always 0), so adding them could change what callers hear.
+    hourlyForecasts.push(row);
+  });
+
+  return {
+    type: "Feature",
+    properties: {
+      currentConditions,
+      forecastGroup,
+      hourlyForecastGroup: { hourlyForecasts }
+    }
+  };
+}
+
+async function fetchEnvironmentCanadaCityPageFromDatamart(location) {
+  const entry = EC_DATAMART_SITES[location.id];
+  if (!entry) return null; // unknown location: caller falls back to the API
+  const started = Date.now();
+  const url = await findLatestDatamartCityPageUrl(entry.province, entry.site);
+  const xml = await datamartGetText(url);
+  const item = ecXmlToApiItem(xml);
+  console.log("EC DATAMART OK", url, "ms=", Date.now() - started);
+  return item;
+}
+
 async function fetchEnvironmentCanadaCityPage(location) {
   if (!location || location.country !== "CA") return null;
 
   const cacheKey = `ec-citypage:${location.ecCityPageId || cacheKeyForLocation(location)}`;
   const cached = cacheGet(ecCityPageCache, cacheKey, EC_CITYPAGE_CACHE_MS);
   if (cached) return cached;
+
+  if (EC_SOURCE !== "api") {
+    const fromDatamart = await fetchEnvironmentCanadaCityPageFromDatamart(location);
+    if (fromDatamart) return cacheSet(ecCityPageCache, cacheKey, fromDatamart);
+  }
 
   let pointId = location.ecCityPageId || "";
 
