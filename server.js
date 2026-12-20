@@ -3880,6 +3880,160 @@ function isSimpleSpeechPlayback(playback) {
   return ["exchange", "border", "prices"].includes(playback?.type);
 }
 
+// ===========================================================================
+// Usage log (Dec 2026): one row per use of exchange / prices options, in a
+// PRIVATE Google Sheet (Render setting USAGE_SHEET_ID). The sheet is shared
+// only with this line's Google service account. Never stored in the public
+// audio bucket. Leave USAGE_SHEET_ID empty to turn logging off.
+// Writing happens in the background, in batches; a Sheets problem never
+// affects the caller.
+// ===========================================================================
+
+const USAGE_SHEET_ID = String(process.env.USAGE_SHEET_ID || "").trim();
+const USAGE_FLUSH_MS = 5000;
+const USAGE_MAX_QUEUE = 2000;
+const usageQueue = [];
+let usageFlushTimer = null;
+let usageFlushing = false;
+let usageSheetReady = false;
+let usageAuthClient = null;
+
+function usageNowParts() {
+  const now = new Date();
+  const date = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Toronto", year: "numeric", month: "2-digit", day: "2-digit"
+  }).format(now); // YYYY-MM-DD
+  const time = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Toronto", hour: "numeric", minute: "2-digit", hour12: true
+  }).format(now);
+  return { date, time };
+}
+
+function logUsage(req, option, detail = "") {
+  if (!USAGE_SHEET_ID) return;
+  try {
+    const { date, time } = usageNowParts();
+    const caller = String(req?.body?.From || "unknown").trim();
+    // Leading apostrophe keeps "+1514..." as text in Sheets.
+    usageQueue.push([date, time, `'${caller}`, option, detail]);
+    if (usageQueue.length > USAGE_MAX_QUEUE) usageQueue.splice(0, usageQueue.length - USAGE_MAX_QUEUE);
+    if (!usageFlushTimer) {
+      usageFlushTimer = setTimeout(() => {
+        usageFlushTimer = null;
+        flushUsageLog().catch((error) => console.error("USAGE LOG flush failed:", error.message));
+      }, USAGE_FLUSH_MS);
+    }
+  } catch (error) {
+    console.error("USAGE LOG error:", error.message);
+  }
+}
+
+async function usageSheetsRequest(method, urlPath, data) {
+  if (!usageAuthClient) {
+    const { GoogleAuth } = require("google-auth-library");
+    usageAuthClient = await new GoogleAuth({
+      scopes: ["https://www.googleapis.com/auth/spreadsheets"]
+    }).getClient();
+  }
+  const response = await usageAuthClient.request({
+    url: `https://sheets.googleapis.com/v4/spreadsheets/${USAGE_SHEET_ID}${urlPath}`,
+    method,
+    data,
+    timeout: 15000
+  });
+  return response.data;
+}
+
+const USAGE_SUMMARY_CELLS = [
+  ["A1", "Total different callers"], ["B1", "=COUNTUNIQUE(Log!C2:C)"],
+  ["A2", "Total checks"], ["B2", "=COUNTA(Log!D2:D)"],
+  ["A4", "By option"],
+  ["A5", "=IFERROR(QUERY(Log!A:E,\"select D, count(D) where D is not null group by D order by count(D) desc label D 'Option', count(D) 'Times checked'\",1),\"\")"],
+  ["D4", "Different callers by option"],
+  ["D5", "=IFERROR(QUERY(UNIQUE(FILTER({Log!D2:D,Log!C2:C},Log!D2:D<>\"\")),\"select Col1, count(Col2) group by Col1 order by count(Col2) desc label Col1 'Option', count(Col2) 'Different callers'\",0),\"\")"],
+  ["G4", "By day"],
+  ["G5", "=IFERROR(QUERY(Log!A:E,\"select A, count(A) where A is not null group by A order by A desc label A 'Date', count(A) 'Times checked'\",1),\"\")"],
+  ["J4", "Different callers by day"],
+  ["J5", "=IFERROR(QUERY(UNIQUE(FILTER({Log!A2:A,Log!C2:C},Log!A2:A<>\"\")),\"select Col1, count(Col2) group by Col1 order by Col1 desc label Col1 'Date', count(Col2) 'Different callers'\",0),\"\")"]
+];
+
+// First write only: make the "Log" and "Summary" tabs if they are missing.
+async function ensureUsageSheet() {
+  if (usageSheetReady) return;
+  const meta = await usageSheetsRequest("GET", "?fields=sheets.properties");
+  const sheets = (meta.sheets || []).map((s) => s.properties);
+  const titles = sheets.map((p) => p.title);
+  const requests = [];
+
+  if (!titles.includes("Log")) {
+    const blankFirst = sheets.length === 1 && titles[0] === "Sheet1";
+    requests.push(
+      blankFirst
+        ? { updateSheetProperties: { properties: { sheetId: sheets[0].sheetId, title: "Log", gridProperties: { frozenRowCount: 1 } }, fields: "title,gridProperties.frozenRowCount" } }
+        : { addSheet: { properties: { title: "Log", gridProperties: { frozenRowCount: 1 } } } }
+    );
+  }
+  const needSummary = !titles.includes("Summary");
+  if (needSummary) requests.push({ addSheet: { properties: { title: "Summary" } } });
+
+  if (requests.length) await usageSheetsRequest("POST", ":batchUpdate", { requests });
+
+  if (!titles.includes("Log")) {
+    await usageSheetsRequest("PUT", "/values/Log!A1:E1?valueInputOption=RAW", {
+      values: [["Date", "Time", "Caller", "Option", "Detail"]]
+    });
+  }
+  if (needSummary) {
+    await usageSheetsRequest("POST", "/values:batchUpdate", {
+      valueInputOption: "USER_ENTERED",
+      data: USAGE_SUMMARY_CELLS.map(([cell, value]) => ({ range: `Summary!${cell}`, values: [[value]] }))
+    });
+  }
+  usageSheetReady = true;
+  console.log("USAGE LOG sheet ready");
+}
+
+async function flushUsageLog() {
+  if (usageFlushing || !usageQueue.length || !USAGE_SHEET_ID) return;
+  usageFlushing = true;
+  const rows = usageQueue.splice(0, usageQueue.length);
+  try {
+    await ensureUsageSheet();
+    await usageSheetsRequest(
+      "POST",
+      "/values/Log!A:E:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS",
+      { values: rows }
+    );
+    console.log("USAGE LOG wrote", rows.length, "row(s)");
+  } catch (error) {
+    // Put the rows back; the next use of the line tries again.
+    usageQueue.unshift(...rows);
+    if (usageQueue.length > USAGE_MAX_QUEUE) usageQueue.splice(USAGE_MAX_QUEUE);
+    console.error("USAGE LOG write failed:", error.message);
+  } finally {
+    usageFlushing = false;
+    // Rows that arrived while writing (or after a failure) go in the next batch.
+    if (usageQueue.length && !usageFlushTimer) {
+      usageFlushTimer = setTimeout(() => {
+        usageFlushTimer = null;
+        flushUsageLog().catch((error) => console.error("USAGE LOG flush failed:", error.message));
+      }, USAGE_FLUSH_MS);
+    }
+  }
+}
+
+// Render stops the old server on each deploy: write what is waiting first.
+process.once("SIGTERM", () => {
+  const done = () => process.exit(0);
+  if (!usageQueue.length) return done();
+  flushUsageLog().finally(done);
+  setTimeout(done, 8000).unref();
+});
+
+function exchangePairLabel(from, to) {
+  return `${EXCHANGE_V2_CURRENCIES[from].plural} → ${EXCHANGE_V2_CURRENCIES[to].plural}`;
+}
+
 function normalizeBorderWaitText(value) {
   const text = String(value || "").trim();
   if (!text || text === "--") return "currently unavailable";
@@ -5758,6 +5912,7 @@ app.post("/set-exchange-choice", async (req, res) => {
       if (digit === "1" || digit === "2") {
         const pair = digit === "1" ? { from: "USD", to: "CAD" } : { from: "CAD", to: "USD" };
         setExchangeSelection(req, await buildExchangeV2Selection(pair.from, pair.to, "exchange-menu"));
+        logUsage(req, "Exchange", exchangePairLabel(pair.from, pair.to));
         const amountTwiml = await buildStateTwiml(req, "exchange-amount", { push: false });
         return res.type("text/xml").send(amountTwiml.toString());
       }
@@ -5769,6 +5924,9 @@ app.post("/set-exchange-choice", async (req, res) => {
         return res.type("text/xml").send(currencyTwiml.toString());
       }
     } catch (error) {
+      if (digit === "1" || digit === "2") {
+        logUsage(req, "Exchange", `${digit === "1" ? exchangePairLabel("USD", "CAD") : exchangePairLabel("CAD", "USD")} (not available)`);
+      }
       console.error("SET-EXCHANGE-CHOICE v2 error:", error.message);
       say(twiml, "Sorry, I could not retrieve the exchange rate right now.");
       twiml.redirect({ method: "POST" }, "/exchange-menu-prompt");
@@ -5837,9 +5995,11 @@ app.post("/set-exchange-currency-choice", async (req, res) => {
 
   try {
     setExchangeSelection(req, await buildExchangeV2Selection(pair.from, pair.to, "exchange-currency-menu"));
+    logUsage(req, "Exchange", exchangePairLabel(pair.from, pair.to));
     const amountTwiml = await buildStateTwiml(req, "exchange-amount", { push: false });
     return res.type("text/xml").send(amountTwiml.toString());
   } catch (error) {
+    logUsage(req, "Exchange", `${exchangePairLabel(pair.from, pair.to)} (not available)`);
     console.error("SET-EXCHANGE-CURRENCY-CHOICE error:", error.message);
     say(twiml, "Sorry, I could not retrieve the exchange rate right now.");
     twiml.redirect({ method: "POST" }, "/exchange-currency-menu-prompt");
@@ -5865,19 +6025,29 @@ app.post("/metals-menu", async (req, res) => {
 
   const digit = getDigits(req);
   try {
-    if (digit === "1" && metalsOn()) return res.type("text/xml").send(speakPriceTwiml(req, await buildMetalsSpeech()));
-    if (digit === "2" && metalsOn()) return res.type("text/xml").send(speakPriceTwiml(req, await buildBitcoinSpeech()));
+    if (digit === "1" && metalsOn()) {
+      const speech = await buildMetalsSpeech();
+      logUsage(req, "Gold and silver");
+      return res.type("text/xml").send(speakPriceTwiml(req, speech));
+    }
+    if (digit === "2" && metalsOn()) {
+      const speech = await buildBitcoinSpeech();
+      logUsage(req, "Bitcoin");
+      return res.type("text/xml").send(speakPriceTwiml(req, speech));
+    }
     if (digit === "3" && gasOn()) {
       const gasTwiml = await buildStateTwiml(req, "gas-menu");
       return res.type("text/xml").send(gasTwiml.toString());
     }
     if (digit === "4") {
       // Stocks: announced, not built yet (needs a paid licence for public use).
+      logUsage(req, "Stocks (coming soon)");
       say(twiml, "Stock prices are coming soon.");
       twiml.redirect({ method: "POST" }, "/metals-menu-prompt");
       return res.type("text/xml").send(twiml.toString());
     }
   } catch (error) {
+    logUsage(req, digit === "2" ? "Bitcoin" : "Gold and silver", "(not available)");
     console.error("METALS-MENU error:", error.message);
     say(twiml, "Sorry, I could not retrieve that price right now.");
     twiml.redirect({ method: "POST" }, "/metals-menu-prompt");
@@ -5907,9 +6077,18 @@ app.post("/gas-menu", async (req, res) => {
 
   const digit = getDigits(req);
   try {
-    if (digit === "1") return res.type("text/xml").send(speakPriceTwiml(req, await buildGasMontrealSpeech()));
-    if (digit === "2") return res.type("text/xml").send(speakPriceTwiml(req, await buildGasNewYorkSpeech()));
+    if (digit === "1") {
+      const speech = await buildGasMontrealSpeech();
+      logUsage(req, "Gas Montreal");
+      return res.type("text/xml").send(speakPriceTwiml(req, speech));
+    }
+    if (digit === "2") {
+      const speech = await buildGasNewYorkSpeech();
+      logUsage(req, "Gas New York");
+      return res.type("text/xml").send(speakPriceTwiml(req, speech));
+    }
   } catch (error) {
+    logUsage(req, digit === "2" ? "Gas New York" : "Gas Montreal", "(not available)");
     console.error("GAS-MENU error:", error.message);
     say(twiml, "Sorry, gas prices are not available right now.");
     twiml.redirect({ method: "POST" }, "/gas-menu-prompt");
