@@ -847,7 +847,10 @@ function shouldTrackHistoryState(state) {
     "catskills-menu",
     "main-menu",
     "forecast-menu",
-    "exchange-menu"
+    "exchange-menu",
+    "exchange-currency-menu",
+    "metals-menu",
+    "gas-menu"
   ].includes(state);
 }
 
@@ -898,6 +901,7 @@ function clearCallState(req) {
   menuHistoryByCall.delete(key);
   unitPreferenceByCall.delete(key);
   exchangeSelectionByCall.delete(key);
+  exchangeCurrencyByCall.delete(key);
   borderDirectionByCall.delete(key);
   introAdPlayedByCall.delete(key);
   noInputCountByCall.delete(key);
@@ -1302,7 +1306,23 @@ function buildRootMenuIntroText() {
 }
 
 function buildRootMenuChoicesText() {
-  return "Press 1 for weather. Press 2 for exchange rate. Press 4 for border wait time. To advertise, or to leave comments and feedback, press 9.";
+  if (!featureOn("FEATURE_METALS") && !featureOn("FEATURE_GAS")) {
+    return "Press 1 for weather. Press 2 for exchange rate. Press 4 for border wait time. To advertise, or to leave comments and feedback, press 9.";
+  }
+  const metals = featureOn("FEATURE_METALS");
+  const gas = featureOn("FEATURE_GAS");
+  const pricesLabel = metals && gas
+    ? "gold, silver, Bitcoin, gas prices and stocks"
+    : metals
+      ? "gold, silver, Bitcoin and stocks"
+      : "gas prices and stocks";
+  return [
+    "Press 1 for weather.",
+    "Press 2 for exchange rate.",
+    `Press 3 for ${pricesLabel}.`,
+    "Press 4 for border wait time.",
+    "To advertise, or to leave comments and feedback, press 9."
+  ].join(" ");
 }
 
 function buildRootMenuText() {
@@ -1610,7 +1630,7 @@ function afterActionTwiml(req) {
 
   const playback = getLastPlayback(req);
 
-  if (playback?.type === "exchange" || playback?.type === "border") {
+  if (isSimpleSpeechPlayback(playback)) {
     say(gather, "Press star to go back. Press pound to repeat. Press 5 for the main menu.");
   } else {
     const unit = getUnitPreference(req);
@@ -3408,6 +3428,458 @@ function buildExchangeTotalSpeech(selection, amount) {
   return `${formatMoneyAmount(amountNumber)} dollars equals ${formatMoneyAmount(total)} ${currencySpeech(selection.to)}.`;
 }
 
+// ===========================================================================
+// New options (Dec 2026): exchange v2, gold/silver/Bitcoin, gas prices.
+// Each has its own on/off switch in Render > Environment:
+//   FEATURE_EXCHANGE_V2=0  -> exchange works exactly as before (Frankfurter)
+//   FEATURE_METALS=0       -> main menu 3 says "not available yet" again
+//   FEATURE_GAS=0          -> main menu 5 is not offered
+// Prices are spoken with the Twilio voice (like exchange already was), so a
+// price change never costs Google text-to-speech.
+// ===========================================================================
+
+const EXCHANGE_V2_CURRENCIES = {
+  USD: { plural: "U S dollars", singular: "U S dollar" },
+  CAD: { plural: "Canadian dollars", singular: "Canadian dollar" },
+  ILS: { plural: "Israeli shekels", singular: "Israeli shekel", short: "shekels" },
+  EUR: { plural: "euros", singular: "euro", short: "euros" },
+  GBP: { plural: "British pounds", singular: "British pound", short: "pounds" },
+  UAH: { plural: "Ukrainian hryvnia", singular: "Ukrainian hryvnia", short: "hryvnia" },
+  CHF: { plural: "Swiss francs", singular: "Swiss franc", short: "Swiss francs" },
+  AUD: { plural: "Australian dollars", singular: "Australian dollar", short: "Australian dollars" }
+};
+
+// Exchange menu keys 3 to 8.
+const EXCHANGE_V2_MENU_CURRENCIES = { "3": "ILS", "4": "EUR", "5": "GBP", "6": "UAH", "7": "CHF", "8": "AUD" };
+
+const DAILY_RATES_URLS = [
+  "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json",
+  "https://latest.currency-api.pages.dev/v1/currencies/usd.json"
+];
+const DAILY_RATES_CACHE_MS = 30 * 60 * 1000;
+const METALS_CACHE_MS = 60 * 1000;
+const GAS_MTL_CACHE_MS = 2 * 60 * 60 * 1000;
+const GAS_NY_CACHE_MS = 6 * 60 * 60 * 1000;
+const NEW_OPTIONS_TIMEOUT_MS = 8000;
+
+const exchangeCurrencyByCall = new Map();
+let dailyRatesCache = null;
+const metalsPriceCache = new Map();
+let gasMontrealCache = null;
+let gasNewYorkCache = null;
+
+function featureOn(name) {
+  return String(process.env[name] ?? "1").trim() !== "0";
+}
+
+function exchangeV2On() { return featureOn("FEATURE_EXCHANGE_V2"); }
+function metalsOn() { return featureOn("FEATURE_METALS"); }
+function gasOn() { return featureOn("FEATURE_GAS"); }
+
+function getExchangeCurrency(req) {
+  return exchangeCurrencyByCall.get(getCallKey(req)) || null;
+}
+
+function setExchangeCurrency(req, code) {
+  exchangeCurrencyByCall.set(getCallKey(req), code);
+}
+
+// --- Exchange v2 -----------------------------------------------------------
+
+async function fetchDailyRates() {
+  if (dailyRatesCache && Date.now() - dailyRatesCache.fetchedAt <= DAILY_RATES_CACHE_MS) {
+    return dailyRatesCache.data;
+  }
+
+  let lastError;
+  for (const url of DAILY_RATES_URLS) {
+    try {
+      const response = await axios.get(url, { timeout: NEW_OPTIONS_TIMEOUT_MS });
+      const body = response.data || {};
+      const usd = body.usd || {};
+      const date = String(body.date || "").trim();
+      const rates = { USD: 1 };
+      for (const code of Object.keys(EXCHANGE_V2_CURRENCIES)) {
+        if (code === "USD") continue;
+        const value = Number(usd[code.toLowerCase()]);
+        if (!Number.isFinite(value) || value <= 0) throw new Error(`Missing rate for ${code}`);
+        rates[code] = value;
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error("Missing rate date");
+
+      const data = { date, rates, source: url };
+      dailyRatesCache = { data, fetchedAt: Date.now() };
+      console.log("DAILY RATES OK", { date, source: url, USD_CAD: rates.CAD, USD_ILS: rates.ILS });
+      return data;
+    } catch (error) {
+      lastError = error;
+      console.error("DAILY RATES source failed:", url, error.message);
+    }
+  }
+  throw lastError || new Error("Daily rates unavailable");
+}
+
+function crossRate(rates, from, to) {
+  const rate = Number(rates[to]) / Number(rates[from]);
+  if (!Number.isFinite(rate) || rate <= 0) throw new Error(`Invalid rate ${from}->${to}`);
+  return rate;
+}
+
+function torontoParts(date) {
+  const parts = {};
+  for (const p of new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Toronto",
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true
+  }).formatToParts(date)) {
+    parts[p.type] = p.value;
+  }
+  return parts;
+}
+
+// The daily file is published at midnight UTC (7 PM Montreal / New York time)
+// on the date it carries. The currency market is closed from Friday 5 PM to
+// Sunday 5 PM New York time, so a weekend file holds Friday's closing rate.
+function dailyRateAsOfSpeech(dateText) {
+  const snapshot = new Date(`${dateText}T00:00:00Z`);
+  const p = torontoParts(snapshot);
+  const hour24 = Number(
+    new Intl.DateTimeFormat("en-US", { timeZone: "America/Toronto", hour: "numeric", hourCycle: "h23" }).format(snapshot)
+  );
+  const day = p.weekday;
+  const marketClosed =
+    (day === "Friday" && hour24 >= 17) || day === "Saturday" || (day === "Sunday" && hour24 < 17);
+
+  if (marketClosed) {
+    const back = day === "Friday" ? 0 : day === "Saturday" ? 1 : 2;
+    const friday = torontoParts(new Date(snapshot.getTime() - back * 24 * 3600 * 1000));
+    return `Market closed. Last rate, Friday, ${friday.month} ${friday.day}`;
+  }
+
+  const time = `${p.hour}${p.minute === "00" ? "" : `:${p.minute}`} ${p.dayPeriod}`;
+  return `Market rate as of ${day}, ${p.month} ${p.day}, ${time}`;
+}
+
+function formatRateSpeech(rate) {
+  return rate >= 1 ? rate.toFixed(4) : rate.toPrecision(4);
+}
+
+function formatMoneyWithCommas(value) {
+  return Number(value || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function buildExchangeV2MenuText() {
+  return [
+    "Press 1 to convert U S dollars to Canadian dollars.",
+    "Press 2 to convert Canadian dollars to U S dollars.",
+    "Press 3 for Israeli shekels.",
+    "Press 4 for euros.",
+    "Press 5 for British pounds.",
+    "Press 6 for Ukrainian hryvnia.",
+    "Press 7 for Swiss francs.",
+    "Press 8 for Australian dollars.",
+    "Press star for the previous menu."
+  ].join(" ");
+}
+
+function exchangeCurrencyPairs(code) {
+  return {
+    "1": { from: "USD", to: code },
+    "2": { from: code, to: "USD" },
+    "3": { from: "CAD", to: code },
+    "4": { from: code, to: "CAD" }
+  };
+}
+
+function buildExchangeCurrencyMenuText(code) {
+  const c = EXCHANGE_V2_CURRENCIES[code];
+  return [
+    `${c.plural.charAt(0).toUpperCase()}${c.plural.slice(1)}.`,
+    `Press 1 for U S dollars to ${c.short}.`,
+    `Press 2 for ${c.short} to U S dollars.`,
+    `Press 3 for Canadian dollars to ${c.short}.`,
+    `Press 4 for ${c.short} to Canadian dollars.`,
+    "Press star for the previous menu."
+  ].join(" ");
+}
+
+function exchangeV2MenuTwiml() {
+  const twiml = new VoiceResponse();
+  const gather = twiml.gather(gatherOptions("/set-exchange-choice", 7, 1));
+  sayOrPlayGlobalAudio(gather, "exchange-menu-v2", buildExchangeV2MenuText());
+  twiml.redirect({ method: "POST" }, "/exchange-menu-prompt");
+  return twiml;
+}
+
+function exchangeCurrencyMenuTwiml(code) {
+  const twiml = new VoiceResponse();
+  const gather = twiml.gather(gatherOptions("/set-exchange-currency-choice", 7, 1));
+  sayOrPlayGlobalAudio(gather, `exchange-currency-${code.toLowerCase()}`, buildExchangeCurrencyMenuText(code));
+  twiml.redirect({ method: "POST" }, "/exchange-currency-menu-prompt");
+  return twiml;
+}
+
+async function buildExchangeV2Selection(from, to, backState) {
+  const daily = await fetchDailyRates();
+  const rate = crossRate(daily.rates, from, to);
+  console.log("EXCHANGE RATE GIVEN", { from, to, rate, date: daily.date });
+  return {
+    v2: true,
+    from,
+    to,
+    rate,
+    date: daily.date,
+    asOfSpeech: dailyRateAsOfSpeech(daily.date),
+    backState
+  };
+}
+
+function exchangeV2AmountPromptTwiml(selection) {
+  const twiml = new VoiceResponse();
+  const gather = twiml.gather({
+    input: "dtmf",
+    action: "/exchange-amount",
+    method: "POST",
+    timeout: 8,
+    finishOnKey: "#"
+  });
+
+  const from = EXCHANGE_V2_CURRENCIES[selection.from];
+  const to = EXCHANGE_V2_CURRENCIES[selection.to];
+
+  say(
+    gather,
+    `${from.plural} to ${to.plural}. ${selection.asOfSpeech}. One ${from.singular} equals ${formatRateSpeech(selection.rate)} ${to.plural}. Enter the amount of ${from.plural} you want to exchange, then press pound. Press star to go back.`
+  );
+
+  twiml.redirect({ method: "POST" }, "/exchange-amount-prompt");
+  return twiml;
+}
+
+function buildExchangeV2TotalSpeech(selection, amount) {
+  const total = Number(amount) * Number(selection.rate);
+  const from = EXCHANGE_V2_CURRENCIES[selection.from];
+  const to = EXCHANGE_V2_CURRENCIES[selection.to];
+  const amountText = Number(amount).toLocaleString("en-US");
+  return `${amountText} ${Number(amount) === 1 ? from.singular : from.plural} equals ${formatMoneyWithCommas(total)} ${to.plural}.`;
+}
+
+// --- Gold, silver, Bitcoin (gold-api.com: free, commercial use permitted) ---
+
+async function fetchGoldApiPrice(symbol) {
+  const cached = metalsPriceCache.get(symbol);
+  if (cached && Date.now() - cached.fetchedAt <= METALS_CACHE_MS) return cached.data;
+
+  const response = await axios.get(`https://api.gold-api.com/price/${symbol}`, {
+    timeout: NEW_OPTIONS_TIMEOUT_MS
+  });
+  const price = Number(response.data?.price);
+  const updatedAt = new Date(String(response.data?.updatedAt || ""));
+  if (!Number.isFinite(price) || price <= 0) throw new Error(`Invalid ${symbol} price`);
+  if (Number.isNaN(updatedAt.getTime())) throw new Error(`Missing ${symbol} time`);
+
+  const data = { symbol, price, updatedAt };
+  metalsPriceCache.set(symbol, { data, fetchedAt: Date.now() });
+  console.log("PRICE OK", symbol, price, updatedAt.toISOString());
+  return data;
+}
+
+function dollarsAndCentsSpeech(value) {
+  const rounded = Math.round(Number(value) * 100) / 100;
+  const dollars = Math.floor(rounded);
+  const cents = Math.round((rounded - dollars) * 100);
+  const dollarsText = `${dollars.toLocaleString("en-US")} dollars`;
+  return cents ? `${dollarsText} and ${cents} cents` : dollarsText;
+}
+
+function priceTimeSpeech(date) {
+  const p = torontoParts(date);
+  return `${p.hour}:${p.minute} ${p.dayPeriod}`;
+}
+
+async function buildMetalsSpeech() {
+  const [gold, silver] = await Promise.all([fetchGoldApiPrice("XAU"), fetchGoldApiPrice("XAG")]);
+  const oldest = gold.updatedAt < silver.updatedAt ? gold.updatedAt : silver.updatedAt;
+  return `Gold, ${Math.round(gold.price).toLocaleString("en-US")} U S dollars an ounce. Silver, ${dollarsAndCentsSpeech(silver.price)} an ounce. Prices as of ${priceTimeSpeech(oldest)}.`;
+}
+
+async function buildBitcoinSpeech() {
+  const btc = await fetchGoldApiPrice("BTC");
+  return `Bitcoin, ${Math.round(btc.price).toLocaleString("en-US")} U S dollars. Price as of ${priceTimeSpeech(btc.updatedAt)}.`;
+}
+
+// Main menu 3: the "prices" menu. Room for more later (e.g. stock market).
+function buildMetalsMenuText() {
+  const parts = [];
+  if (metalsOn()) parts.push("Press 1 for gold and silver.", "Press 2 for Bitcoin.");
+  if (gasOn()) parts.push("Press 3 for gas prices.");
+  parts.push("Press 4 for stocks.");
+  parts.push("Press star for the previous menu.");
+  return parts.join(" ");
+}
+
+function metalsMenuTwiml() {
+  const twiml = new VoiceResponse();
+  const gather = twiml.gather(gatherOptions("/metals-menu", 7, 1));
+  sayOrPlayGlobalAudio(gather, "metals-menu", buildMetalsMenuText());
+  twiml.redirect({ method: "POST" }, "/metals-menu-prompt");
+  return twiml;
+}
+
+// --- Gas prices --------------------------------------------------------------
+
+const FRENCH_MONTHS = {
+  janvier: "January", "février": "February", fevrier: "February", mars: "March", avril: "April",
+  mai: "May", juin: "June", juillet: "July", "août": "August", aout: "August", septembre: "September",
+  octobre: "October", novembre: "November", "décembre": "December", decembre: "December"
+};
+const FRENCH_DAYS = {
+  lundi: "Monday", mardi: "Tuesday", mercredi: "Wednesday", jeudi: "Thursday",
+  vendredi: "Friday", samedi: "Saturday", dimanche: "Sunday"
+};
+
+// Régie de l'énergie du Québec: its public page shows Montréal's daily
+// average regular gas price by default ("Filtre actif: Montréal").
+function parseRegieMontrealDaily(html) {
+  const text = String(html || "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&#0?39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, " ")
+    .replace(/\s+/g, " ");
+
+  const filterAt = text.indexOf("Filtre actif");
+  if (filterAt < 0 || !/^Filtre actif Montréal\b/.test(text.slice(filterAt, filterAt + 40))) {
+    throw new Error("Régie page is not showing Montréal");
+  }
+
+  const dailyAt = text.indexOf("Moyenne quotidienne");
+  if (dailyAt < 0) throw new Error("Régie page has no daily average");
+  const section = text.slice(dailyAt, text.indexOf("Moyenne hebdomadaire", dailyAt) > 0
+    ? text.indexOf("Moyenne hebdomadaire", dailyAt)
+    : dailyAt + 2000);
+
+  const re = /(Lundi|Mardi|Mercredi|Jeudi|Vendredi|Samedi|Dimanche) \((\d{1,2}) ([a-zéû]+) (\d{4})\) (\d{2,3}(?:[.,]\d)?) ¢\/litre/gi;
+  const rows = [...section.matchAll(re)].map((m) => ({
+    weekday: FRENCH_DAYS[m[1].toLowerCase()],
+    day: Number(m[2]),
+    month: FRENCH_MONTHS[m[3].toLowerCase()],
+    year: Number(m[4]),
+    cents: Number(m[5].replace(",", "."))
+  }));
+
+  const last = rows[rows.length - 1];
+  if (!last || !last.weekday || !last.month || !Number.isFinite(last.cents) || last.cents < 50 || last.cents > 400) {
+    throw new Error("Régie daily average not readable");
+  }
+  return last;
+}
+
+async function fetchGasMontreal() {
+  if (gasMontrealCache && Date.now() - gasMontrealCache.fetchedAt <= GAS_MTL_CACHE_MS) {
+    return gasMontrealCache.data;
+  }
+  const response = await axios.get("https://www.regie-energie.qc.ca/fr/prix-produits-petroliers", {
+    timeout: 12000, // page is ~650 KB, usually ~2 s
+
+    responseType: "text",
+    headers: { "User-Agent": "Mozilla/5.0 (weather-and-info-line)" }
+  });
+  const data = parseRegieMontrealDaily(response.data);
+  gasMontrealCache = { data, fetchedAt: Date.now() };
+  console.log("GAS MONTREAL OK", data);
+  return data;
+}
+
+// U.S. EIA weekly retail price, New York City regular gasoline.
+async function fetchGasNewYork() {
+  if (gasNewYorkCache && Date.now() - gasNewYorkCache.fetchedAt <= GAS_NY_CACHE_MS) {
+    return gasNewYorkCache.data;
+  }
+  const apiKey = String(process.env.EIA_API_KEY || "DEMO_KEY").trim();
+  const response = await axios.get("https://api.eia.gov/v2/petroleum/pri/gnd/data/", {
+    timeout: NEW_OPTIONS_TIMEOUT_MS,
+    params: {
+      api_key: apiKey,
+      frequency: "weekly",
+      "data[0]": "value",
+      "facets[series][]": "EMM_EPMR_PTE_Y35NY_DPG",
+      "sort[0][column]": "period",
+      "sort[0][direction]": "desc",
+      length: 1
+    }
+  });
+  const row = response.data?.response?.data?.[0];
+  const price = Number(row?.value);
+  const period = String(row?.period || "");
+  if (!Number.isFinite(price) || price <= 0 || !/^\d{4}-\d{2}-\d{2}$/.test(period)) {
+    throw new Error("EIA New York price not readable");
+  }
+  const data = { price, period };
+  gasNewYorkCache = { data, fetchedAt: Date.now() };
+  console.log("GAS NEW YORK OK", data);
+  return data;
+}
+
+async function buildGasMontrealSpeech() {
+  const g = await fetchGasMontreal();
+  return `Montreal regular gas, ${g.weekday} ${g.month} ${g.day} average: ${g.cents.toFixed(1)} cents a litre.`;
+}
+
+async function buildGasNewYorkSpeech() {
+  const g = await fetchGasNewYork();
+  const p = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "long", day: "numeric" }).format(
+    new Date(`${g.period}T12:00:00Z`)
+  );
+  // EIA API terms ask that the source be named.
+  return `New York City regular gas, week of ${p}: ${dollarsAndCentsSpeech(g.price)} a gallon. Source: U.S. Energy Information Administration.`;
+}
+
+function buildGasMenuText() {
+  return "Press 1 for Montreal. Press 2 for New York City. Press star for the previous menu.";
+}
+
+function gasMenuTwiml() {
+  const twiml = new VoiceResponse();
+  const gather = twiml.gather(gatherOptions("/gas-menu", 7, 1));
+  sayOrPlayGlobalAudio(gather, "gas-menu", buildGasMenuText());
+  twiml.redirect({ method: "POST" }, "/gas-menu-prompt");
+  return twiml;
+}
+
+// Shared by the new price options: speak, remember for "pound to repeat".
+function speakPriceTwiml(req, speech) {
+  setLastPlayback(req, { type: "prices", speech });
+  // So star during the price goes back to the menu it came from.
+  setMenuState(req, "playback");
+  return playbackWithStarTwiml(speech);
+}
+
+// Loads exchange, gold/silver/Bitcoin and gas into memory ahead of callers.
+async function warmPrices() {
+  const results = {};
+  const run = async (name, fn) => {
+    try {
+      results[name] = { ok: true, value: await fn() };
+    } catch (error) {
+      results[name] = { ok: false, error: error.message };
+    }
+  };
+  if (exchangeV2On()) await run("exchange", async () => (await fetchDailyRates()).date);
+  if (metalsOn()) await run("metals", () => buildMetalsSpeech());
+  if (metalsOn()) await run("bitcoin", () => buildBitcoinSpeech());
+  if (gasOn()) await run("gasMontreal", () => buildGasMontrealSpeech());
+  if (gasOn()) await run("gasNewYork", () => buildGasNewYorkSpeech());
+  return results;
+}
+
+function isSimpleSpeechPlayback(playback) {
+  return ["exchange", "border", "prices"].includes(playback?.type);
+}
+
 function normalizeBorderWaitText(value) {
   const text = String(value || "").trim();
   if (!text || text === "--") return "currently unavailable";
@@ -4260,6 +4732,46 @@ for (const unit of ["C", "F"]) {
     })
   );
 
+  // New options' menus (made once; prices themselves use the Twilio voice).
+  if (exchangeV2On()) {
+    results.push(
+      await updateCanadaAudioNow({
+        location: GLOBAL_AUDIO_LOCATION,
+        audioKey: "exchange-menu-v2",
+        text: buildExchangeV2MenuText()
+      })
+    );
+    for (const code of Object.values(EXCHANGE_V2_MENU_CURRENCIES)) {
+      results.push(
+        await updateCanadaAudioNow({
+          location: GLOBAL_AUDIO_LOCATION,
+          audioKey: `exchange-currency-${code.toLowerCase()}`,
+          text: buildExchangeCurrencyMenuText(code)
+        })
+      );
+    }
+  }
+
+  if (metalsOn() || gasOn()) {
+    results.push(
+      await updateCanadaAudioNow({
+        location: GLOBAL_AUDIO_LOCATION,
+        audioKey: "metals-menu",
+        text: buildMetalsMenuText()
+      })
+    );
+  }
+
+  if (gasOn()) {
+    results.push(
+      await updateCanadaAudioNow({
+        location: GLOBAL_AUDIO_LOCATION,
+        audioKey: "gas-menu",
+        text: buildGasMenuText()
+      })
+    );
+  }
+
   return results;
 }
 
@@ -4613,13 +5125,23 @@ async function buildStateTwiml(req, state, { push = true } = {}) {
 
   if (state === "catskills-menu") return catskillsMenuTwiml();
 
-  if (state === "exchange-menu") return exchangeMenuTwiml();
+  if (state === "exchange-menu") return exchangeV2On() ? exchangeV2MenuTwiml() : exchangeMenuTwiml();
+
+  if (state === "exchange-currency-menu") {
+    const code = getExchangeCurrency(req);
+    if (!code || !exchangeV2On()) return exchangeV2On() ? exchangeV2MenuTwiml() : exchangeMenuTwiml();
+    return exchangeCurrencyMenuTwiml(code);
+  }
 
   if (state === "exchange-amount") {
     const selection = getExchangeSelection(req);
-    if (!selection) return exchangeMenuTwiml();
+    if (!selection) return exchangeV2On() ? exchangeV2MenuTwiml() : exchangeMenuTwiml();
+    if (selection.v2) return exchangeV2AmountPromptTwiml(selection);
     return exchangeAmountPromptTwiml(req, selection);
   }
+
+  if (state === "metals-menu") return metalsMenuTwiml();
+  if (state === "gas-menu") return gasMenuTwiml();
 
   if (state === "main-menu") {
     const twiml = new VoiceResponse();
@@ -4644,7 +5166,7 @@ async function buildStateTwiml(req, state, { push = true } = {}) {
       return twiml;
     }
 
-    if (playback.type === "exchange" || playback.type === "border") {
+    if (isSimpleSpeechPlayback(playback)) {
       if (!playback.speech) {
         say(twiml, "There is nothing to repeat yet.");
         twiml.redirect({ method: "POST" }, "/root-menu-prompt");
@@ -4879,6 +5401,21 @@ app.all("/warm-us-audio", async (req, res) => {
   }
 });
 
+app.all("/warm-prices", async (req, res) => {
+  const body = req.body || {};
+  const providedSecret = String(req.query.secret || body.secret || "").trim();
+  if (!WARMUP_SECRET) return res.status(500).json({ ok: false, error: "WARMUP_SECRET is not configured" });
+  if (providedSecret !== WARMUP_SECRET) return res.status(403).json({ ok: false, error: "Forbidden" });
+
+  const startedAt = Date.now();
+  const results = await warmPrices();
+  const ok = Object.values(results).every((r) => r.ok);
+  console.log("WARM PRICES", { ok, tookMs: Date.now() - startedAt, results });
+  // 200 even if one source failed, so the cron job is not disabled for one
+  // slow website; the failure is in the log and in "results".
+  return res.json({ ok, tookMs: Date.now() - startedAt, results });
+});
+
 app.get("/voice", (req, res) => {
   const twiml = new VoiceResponse();
   say(twiml, "Weather and Info Line is running. Please call the phone number to use the interactive menu.");
@@ -4934,6 +5471,10 @@ app.post("/root-menu", async (req, res) => {
     }
 
     if (choice === "3") {
+      if (metalsOn() || gasOn()) {
+        const metalsTwiml = await buildStateTwiml(req, "metals-menu");
+        return res.type("text/xml").send(metalsTwiml.toString());
+      }
       say(twiml, "That feature is not available yet.");
       twiml.redirect({ method: "POST" }, "/root-menu-prompt");
       return res.type("text/xml").send(twiml.toString());
@@ -5211,6 +5752,34 @@ app.post("/set-exchange-choice", async (req, res) => {
     return res.type("text/xml").send(backTwiml.toString());
   }
 
+  if (exchangeV2On()) {
+    const digit = getDigits(req);
+    try {
+      if (digit === "1" || digit === "2") {
+        const pair = digit === "1" ? { from: "USD", to: "CAD" } : { from: "CAD", to: "USD" };
+        setExchangeSelection(req, await buildExchangeV2Selection(pair.from, pair.to, "exchange-menu"));
+        const amountTwiml = await buildStateTwiml(req, "exchange-amount", { push: false });
+        return res.type("text/xml").send(amountTwiml.toString());
+      }
+
+      const code = EXCHANGE_V2_MENU_CURRENCIES[digit];
+      if (code) {
+        setExchangeCurrency(req, code);
+        const currencyTwiml = await buildStateTwiml(req, "exchange-currency-menu");
+        return res.type("text/xml").send(currencyTwiml.toString());
+      }
+    } catch (error) {
+      console.error("SET-EXCHANGE-CHOICE v2 error:", error.message);
+      say(twiml, "Sorry, I could not retrieve the exchange rate right now.");
+      twiml.redirect({ method: "POST" }, "/exchange-menu-prompt");
+      return res.type("text/xml").send(twiml.toString());
+    }
+
+    say(twiml, "I did not understand that exchange choice.");
+    twiml.redirect({ method: "POST" }, "/exchange-menu-prompt");
+    return res.type("text/xml").send(twiml.toString());
+  }
+
   const selection = parseExchangeChoice(req);
 
   if (!selection) {
@@ -5237,6 +5806,119 @@ app.post("/set-exchange-choice", async (req, res) => {
     twiml.redirect({ method: "POST" }, "/exchange-menu-prompt");
     return res.type("text/xml").send(twiml.toString());
   }
+});
+
+// --- New options: exchange currency submenu, gold/silver/Bitcoin, gas -------
+
+app.post("/exchange-currency-menu-prompt", async (req, res) => {
+  const noInputTwiml = trackNoInputOrContinue(req, "exchange-currency-menu");
+  if (noInputTwiml) return res.type("text/xml").send(noInputTwiml.toString());
+  const twiml = await buildStateTwiml(req, "exchange-currency-menu", { push: false });
+  res.type("text/xml").send(twiml.toString());
+});
+
+app.post("/set-exchange-currency-choice", async (req, res) => {
+  const twiml = new VoiceResponse();
+  resetNoInputCount(req);
+
+  if (isBackKey(req)) {
+    const backTwiml = await goBackOneMenu(req);
+    return res.type("text/xml").send(backTwiml.toString());
+  }
+
+  const code = getExchangeCurrency(req);
+  const pair = code ? exchangeCurrencyPairs(code)[getDigits(req)] : null;
+
+  if (!pair) {
+    say(twiml, "I did not understand that choice.");
+    twiml.redirect({ method: "POST" }, "/exchange-currency-menu-prompt");
+    return res.type("text/xml").send(twiml.toString());
+  }
+
+  try {
+    setExchangeSelection(req, await buildExchangeV2Selection(pair.from, pair.to, "exchange-currency-menu"));
+    const amountTwiml = await buildStateTwiml(req, "exchange-amount", { push: false });
+    return res.type("text/xml").send(amountTwiml.toString());
+  } catch (error) {
+    console.error("SET-EXCHANGE-CURRENCY-CHOICE error:", error.message);
+    say(twiml, "Sorry, I could not retrieve the exchange rate right now.");
+    twiml.redirect({ method: "POST" }, "/exchange-currency-menu-prompt");
+    return res.type("text/xml").send(twiml.toString());
+  }
+});
+
+app.post("/metals-menu-prompt", async (req, res) => {
+  const noInputTwiml = trackNoInputOrContinue(req, "metals-menu");
+  if (noInputTwiml) return res.type("text/xml").send(noInputTwiml.toString());
+  const twiml = await buildStateTwiml(req, "metals-menu", { push: false });
+  res.type("text/xml").send(twiml.toString());
+});
+
+app.post("/metals-menu", async (req, res) => {
+  const twiml = new VoiceResponse();
+  resetNoInputCount(req);
+
+  if (isBackKey(req)) {
+    const backTwiml = await goBackOneMenu(req);
+    return res.type("text/xml").send(backTwiml.toString());
+  }
+
+  const digit = getDigits(req);
+  try {
+    if (digit === "1" && metalsOn()) return res.type("text/xml").send(speakPriceTwiml(req, await buildMetalsSpeech()));
+    if (digit === "2" && metalsOn()) return res.type("text/xml").send(speakPriceTwiml(req, await buildBitcoinSpeech()));
+    if (digit === "3" && gasOn()) {
+      const gasTwiml = await buildStateTwiml(req, "gas-menu");
+      return res.type("text/xml").send(gasTwiml.toString());
+    }
+    if (digit === "4") {
+      // Stocks: announced, not built yet (needs a paid licence for public use).
+      say(twiml, "Stock prices are coming soon.");
+      twiml.redirect({ method: "POST" }, "/metals-menu-prompt");
+      return res.type("text/xml").send(twiml.toString());
+    }
+  } catch (error) {
+    console.error("METALS-MENU error:", error.message);
+    say(twiml, "Sorry, I could not retrieve that price right now.");
+    twiml.redirect({ method: "POST" }, "/metals-menu-prompt");
+    return res.type("text/xml").send(twiml.toString());
+  }
+
+  say(twiml, "I did not understand that choice.");
+  twiml.redirect({ method: "POST" }, "/metals-menu-prompt");
+  return res.type("text/xml").send(twiml.toString());
+});
+
+app.post("/gas-menu-prompt", async (req, res) => {
+  const noInputTwiml = trackNoInputOrContinue(req, "gas-menu");
+  if (noInputTwiml) return res.type("text/xml").send(noInputTwiml.toString());
+  const twiml = await buildStateTwiml(req, "gas-menu", { push: false });
+  res.type("text/xml").send(twiml.toString());
+});
+
+app.post("/gas-menu", async (req, res) => {
+  const twiml = new VoiceResponse();
+  resetNoInputCount(req);
+
+  if (isBackKey(req)) {
+    const backTwiml = await goBackOneMenu(req);
+    return res.type("text/xml").send(backTwiml.toString());
+  }
+
+  const digit = getDigits(req);
+  try {
+    if (digit === "1") return res.type("text/xml").send(speakPriceTwiml(req, await buildGasMontrealSpeech()));
+    if (digit === "2") return res.type("text/xml").send(speakPriceTwiml(req, await buildGasNewYorkSpeech()));
+  } catch (error) {
+    console.error("GAS-MENU error:", error.message);
+    say(twiml, "Sorry, gas prices are not available right now.");
+    twiml.redirect({ method: "POST" }, "/gas-menu-prompt");
+    return res.type("text/xml").send(twiml.toString());
+  }
+
+  say(twiml, "I did not understand that choice.");
+  twiml.redirect({ method: "POST" }, "/gas-menu-prompt");
+  return res.type("text/xml").send(twiml.toString());
 });
 
 app.post("/forecast-menu", async (req, res) => {
@@ -5383,12 +6065,17 @@ app.post("/exchange-amount", async (req, res) => {
   resetNoInputCount(req);
 
   try {
+    const selection = getExchangeSelection(req);
+
     if (isBackKey(req)) {
+      // New exchange: star goes back to the menu the rate was chosen from.
+      if (selection?.v2 && selection.backState) {
+        const backTwiml = await buildStateTwiml(req, selection.backState, { push: false });
+        return res.type("text/xml").send(backTwiml.toString());
+      }
       const backTwiml = await goBackOneMenu(req);
       return res.type("text/xml").send(backTwiml.toString());
     }
-
-    const selection = getExchangeSelection(req);
 
     if (!selection) {
       const menuTwiml = await buildStateTwiml(req, "exchange-menu");
@@ -5404,12 +6091,17 @@ app.post("/exchange-amount", async (req, res) => {
       return res.type("text/xml").send(amountTwiml.toString());
     }
 
-    const speech = buildExchangeTotalSpeech(selection, amount);
+    const speech = selection.v2
+      ? buildExchangeV2TotalSpeech(selection, amount)
+      : buildExchangeTotalSpeech(selection, amount);
 
     setLastPlayback(req, {
       type: "exchange",
       speech
     });
+
+    // New exchange: star during the result goes back to the menu it came from.
+    if (selection.v2) setMenuState(req, "playback");
 
     const playbackTwiml = playbackWithStarTwiml(speech);
     return res.type("text/xml").send(playbackTwiml);
@@ -5478,7 +6170,13 @@ app.post("/after", async (req, res) => {
   const choice = parseAfterChoice(req);
 
   if (choice === "5") {
-    if (playback?.type === "border") {
+    // New price options and the new exchange go to the main menu (root);
+    // the old exchange kept its old behaviour.
+    if (
+      playback?.type === "border" ||
+      playback?.type === "prices" ||
+      (playback?.type === "exchange" && exchangeV2On())
+    ) {
       const rootTwiml = await buildStateTwiml(req, "root-menu", { push: false });
       return res.type("text/xml").send(rootTwiml.toString());
     }
@@ -5494,7 +6192,7 @@ app.post("/after", async (req, res) => {
     );
   }
 
-  if (choice === "7" && playback && playback.type !== "exchange" && playback.type !== "border") {
+  if (choice === "7" && playback && !isSimpleSpeechPlayback(playback)) {
     toggleUnitPreference(req);
     const playbackTwiml = await buildStateTwiml(req, "playback", { push: false });
     return res.type("text/xml").send(
